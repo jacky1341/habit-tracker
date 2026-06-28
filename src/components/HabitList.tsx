@@ -1,19 +1,16 @@
-import React from 'react';
-import {
-  View,
-  Text,
-  FlatList,
-  StyleSheet,
-} from 'react-native';
-import { Habit, HabitStats } from '../types';
-import HabitItem from './HabitItem';
-import AddHabit from './AddHabit';
+import React from "react";
+import { View, Text, FlatList, StyleSheet } from "react-native";
+import { HabitStats } from "../types";
+import HabitItem from "./HabitItem";
+import AddHabit from "./AddHabit";
 
 interface Props {
   stats: HabitStats[];
   onToggle: (id: string) => void;
   onDelete: (id: string) => void;
   onAdd: (name: string) => void;
+  onRefresh?: () => void;
+  refreshing?: boolean;
 }
 
 export default function HabitList({
@@ -21,6 +18,8 @@ export default function HabitList({
   onToggle,
   onDelete,
   onAdd,
+  onRefresh,
+  refreshing,
 }: Props) {
   if (stats.length === 0) {
     return (
@@ -40,9 +39,9 @@ export default function HabitList({
       data={stats}
       keyExtractor={(item) => item.habit.id}
       contentContainerStyle={styles.list}
-      ListHeaderComponent={
-        <AddHabit onAdd={onAdd} />
-      }
+      refreshing={refreshing}
+      onRefresh={onRefresh}
+      ListHeaderComponent={<AddHabit onAdd={onAdd} />}
       renderItem={({ item }) => (
         <HabitItem
           habit={item.habit}
@@ -62,8 +61,8 @@ const styles = StyleSheet.create({
   },
   emptyContainer: {
     flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
+    justifyContent: "center",
+    alignItems: "center",
     paddingHorizontal: 40,
   },
   emptyIcon: {
@@ -72,14 +71,14 @@ const styles = StyleSheet.create({
   },
   emptyTitle: {
     fontSize: 20,
-    fontWeight: '600',
-    color: '#374151',
+    fontWeight: "600",
+    color: "#374151",
     marginBottom: 6,
   },
   emptySubtitle: {
     fontSize: 15,
-    color: '#9ca3af',
-    textAlign: 'center',
+    color: "#9ca3af",
+    textAlign: "center",
     marginBottom: 10,
   },
 });
