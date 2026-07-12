@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-Expo SDK 54 + React Native habit tracker app. Single-screen demo with habit CRUD, daily check-off, and streak tracking. Persists to AsyncStorage.
+Expo SDK 54 + React Native habit tracker with Supabase backend. Email/password auth, cache-first local persistence, and background sync. Single screen (no navigation library).
 
 ## Commands
 
@@ -19,36 +19,71 @@ No test runner or linter is configured yet.
 
 ## Architecture
 
-**Flat component tree, no navigation.** `App.tsx` is the root — it owns all state, computes derived stats, and passes callbacks down.
+**Auth gate pattern.** `App.tsx` renders one of three states: loading spinner → `AuthScreen` (no session) → `MainApp` (authenticated, receives `userId`). Supabase session is persisted in AsyncStorage; `onAuthStateChange` listener automatically switches between auth and main views on login/logout.
 
 ```
-App.tsx
-├── Header (inline in App.tsx — title, date, progress bar)
-└── HabitList
-    ├── AddHabit (text input + Add button)
-    └── HabitItem[] (checkbox, name, streak badge)
+App.tsx (auth gate)
+├── AuthScreen          — email/password login + signup, calls supabase.auth
+└── MainApp(userId)
+    ├── Header          — title, date, progress bar, logout button
+    └── HabitList
+        ├── AddHabit    — text input + Add button
+        └── HabitItem[] — checkbox, name, streak badge, long-press delete
 ```
 
-**Data flow is unidirectional:**
-- `Habit[]` is the single source of truth in `App.tsx` state
-- `HabitStats[]` is derived from habits via `buildStats()` and never stored
-- All mutations (`handleAdd`, `handleToggle`, `handleDelete`) create new arrays and pass them to `persistAndRefresh()`, which updates both React state and AsyncStorage
-- Components receive callbacks, never mutate data directly
+**Data flow (cache-first, three-tier):**
 
-**Persistence layer** ([src/storage.ts](src/storage.ts)): `loadHabits()` and `saveHabits()` wrap AsyncStorage under a single key `@habit-tracker/habits`. Called on mount (load) and after every mutation (save). Returns empty array on any failure — app always degrades gracefully.
+```
+UI (App.tsx)
+  → storage.ts (service facade — public API)
+      → AsyncStorage (local cache — instant, works offline)
+      → db.ts (Supabase — background sync)
+```
+
+- **Reads**: cache returned instantly; Supabase syncs in background (fire-and-forget, errors are swallowed)
+- **Writes**: cache updated optimistically → op enqueued to pending queue → immediate sync attempted → if sync fails, op stays queued for next online window
+- **Pending queue**: persisted in AsyncStorage under `@habit-tracker/pending-ops`. `syncPendingOps()` drains it by replaying each op against Supabase; failed ops remain queued.
+
+All mutations from UI are async — `handleToggle`, `handleAdd`, `handleDelete` call the service facade, then re-read cache to refresh state.
+
+**Persistence layer** ([src/storage.ts](src/storage.ts)): five exported functions — `getHabits`, `addHabit`, `toggleHabit`, `removeHabit`, `syncPendingOps`. All require `userId` as first argument. Internally uses two AsyncStorage keys: `@habit-tracker/cached-habits` (full Habit array) and `@habit-tracker/pending-ops` (PendingOp queue). Returns empty array on any failure.
+
+**Supabase layer** ([src/lib/supabase.ts](src/lib/supabase.ts)): client init with `react-native-url-polyfill/auto`, AsyncStorage for session persistence, `detectSessionInUrl: false`. Credentials from `EXPO_PUBLIC_SUPABASE_URL` and `EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY` in [.env](.env).
+
+**Database layer** ([src/lib/db.ts](src/lib/db.ts)): raw Supabase queries — `fetchHabits`, `insertHabit`, `updateHabitDates`, `deleteHabitFromDB`. Maps between camelCase (app) and snake_case (Postgres). All queries scoped by `user_id`.
 
 **Data model** ([src/types.ts](src/types.ts)):
-- `Habit` — id, name, `completedDates` (ISO date strings like `"2026-06-28"`), `createdAt`
-- `HabitStats` — a Habit plus computed `streak` (consecutive days ending today or yesterday), `completedToday` (boolean), `completionRate` (0-1, last 7 days; currently hardcoded to 0)
+- `Habit` — id (UUID via `crypto.randomUUID()`), `userId`, name, `completedDates` (ISO date strings), `createdAt`, `updatedAt` (optional, set by server)
+- `HabitStats` — a Habit plus computed `streak`, `completedToday`, `completionRate`
+- `PendingOp` — `id`, `type` (insert/update/delete), `habitId`, `payload` (partial Habit), `timestamp`
+- `SyncStatus` — `"pending" | "synced" | "conflict"`
 
-**Streak logic** (in `App.tsx`, not a separate module): `computeStreak()` sorts dates descending, checks the latest entry is today or yesterday, then counts backward until a gap. If the latest entry is older than yesterday, streak is 0.
+**Streak logic** (in `App.tsx`): `computeStreak()` sorts dates descending, checks latest is today or yesterday, counts backward until a gap. Returns 0 if latest entry is older than yesterday.
 
-**Visual design system** — green (#10b981) primary, gray (#f3f4f6) background, white cards with light shadows. Completed items get a light green background (#f0fdf6) with strikethrough text.
+**Supabase schema** (runs in SQL Editor):
+
+```sql
+CREATE TABLE habits (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE NOT NULL,
+  name TEXT NOT NULL,
+  completed_dates JSONB DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+ALTER TABLE habits ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Users own their habits" ON habits FOR ALL
+  USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+```
+
+Row-Level Security enforces user data isolation — every query includes `user_id = auth.uid()`.
 
 ## Key patterns
 
-- **No external navigation library** — the app is a single screen. If adding screens, install `expo-router` (file-based routing, already the Expo default template).
-- **Habit IDs** are generated with `Date.now().toString(36) + random` — not cryptographically unique but sufficient for this use case.
-- **Delete is destructive with confirmation** — `HabitItem` uses React Native's `Alert.alert` on long-press before calling `onDelete`.
-- **App icon/splash assets are missing** — `app.json` references `assets/icon.png`, `assets/splash-icon.png`, `assets/adaptive-icon.png`, and `assets/favicon.png` which don't exist. The dev server runs fine without them, but builds will warn.
-- **New architecture enabled** — `"newArchEnabled": true` in `app.json`. This uses React Native's New Architecture (Fabric renderer, TurboModules).
+- **React version is locked** — `react@19.1.0` must match the renderer bundled in `react-native@0.81.5`. Do not upgrade react without also upgrading react-native, or the app will crash with "Incompatible React versions".
+- **No navigation library** — auth vs. main is a conditional render in `App.tsx`, not a navigator. If adding screens, install `expo-router`.
+- **`detectSessionInUrl: false`** is required in the Supabase client config — this is a browser-only feature that crashes in React Native.
+- **Delete is destructive** — `HabitItem` uses `Alert.alert` on long-press before calling `onDelete`.
+- **Visual design** — green (#10b981) primary, gray (#f3f4f6) background, white cards, completed items get light green (#f0fdf6) with strikethrough.
+- **Placeholder assets** exist at `assets/*.png` — green solid-color PNGs generated programmatically. Replace with real app icons before store submission.
+- **New architecture enabled** — `"newArchEnabled": true` in `app.json`.
